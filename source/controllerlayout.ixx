@@ -3,6 +3,10 @@ module;
 #include <common.hxx>
 #include <Xinput.h>
 #include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <asi_settings/asi_settings.hpp>
+#include <upscaler/graphics_api.h>
 #include "OverlayInput.hpp"
 
 export module controllerlayout;
@@ -53,11 +57,45 @@ namespace ControllerLayout
         bool wasClicked = false;
         uint64_t lastMove = 0;
         WORD lastButtons = 0;
+        WORD lastRaw = 0;
         DWORD packetBias = 0;
     };
     PadState pads[XUSER_MAX_COUNT];
 
-    SafetyHookInline shXInputGetState;
+    // GTAIV.EFLC.FusionFix.controller.log next to the settings file: the hooks, whether the game reads the pad through
+    // them and why the layout applies or not. A few hundred lines at most.
+    std::mutex logLock;
+    std::ofstream logFile;
+    int32_t logLines = 0;
+
+    void Log(const std::string& line)
+    {
+        std::lock_guard guard(logLock);
+        if (!logFile.is_open() || logLines >= 400)
+            return;
+        ++logLines;
+        SYSTEMTIME now;
+        GetLocalTime(&now);
+        char stamp[16];
+        sprintf_s(stamp, "%02u:%02u:%02u.%03u ", now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+        logFile << stamp << line << std::endl;
+    }
+
+    std::string Hex(WORD value)
+    {
+        char text[8];
+        sprintf_s(text, "%04X", value);
+        return text;
+    }
+
+    // Every XInput the game may read the pad with, each hooked once (Wine and Proton have their own builds of each)
+    constexpr const wchar_t* XInputNames[] = { L"xinput1_4.dll", L"xinput1_3.dll", L"xinput1_2.dll", L"xinput1_1.dll", L"xinput9_1_0.dll" };
+    constexpr size_t XInputCount = std::size(XInputNames);
+    SafetyHookInline xinputHooks[XInputCount];
+    void* xinputTargets[XInputCount] = {};
+    std::atomic<bool> xinputCalled[XInputCount] = {};
+    // An XInput that calls another one's hooked function remaps once
+    thread_local int32_t hookDepth = 0;
 
     Context CurrentContext()
     {
@@ -84,7 +122,15 @@ namespace ControllerLayout
         const bool moving = now - pad.lastMove <= StopDelayMs;
 
         WORD output = buttons;
-        switch (CurrentContext())
+        const Context current = CurrentContext();
+        static Context loggedCurrent = Context::Standard;
+        if (current != loggedCurrent)
+        {
+            constexpr const char* names[] = { "standard", "GTA VI on foot", "GTA VI fist fight" };
+            Log(std::string("Pad remap now ") + names[static_cast<int32_t>(current)]);
+            loggedCurrent = current;
+        }
+        switch (current)
         {
         case Context::Standard:
             pad.stride = Stride::None;
@@ -112,6 +158,21 @@ namespace ControllerLayout
             break;
         }
 
+        static Stride loggedStride = Stride::None;
+        static int32_t remapsLogged = 0;
+        if (pad.stride != loggedStride)
+        {
+            constexpr const char* names[] = { "none", "run", "sprint" };
+            Log(std::string("Stride ") + names[static_cast<int32_t>(pad.stride)]);
+            loggedStride = pad.stride;
+        }
+        if (buttons != pad.lastRaw && remapsLogged < 40)
+        {
+            ++remapsLogged;
+            Log("Buttons " + Hex(buttons) + " -> " + Hex(output));
+        }
+        pad.lastRaw = buttons;
+
         // The packet number changes with every change of the state, also the ones made here
         if (output != pad.lastButtons)
             ++pad.packetBias;
@@ -120,27 +181,103 @@ namespace ControllerLayout
         state.dwPacketNumber += pad.packetBias;
     }
 
+    template <size_t N>
     DWORD WINAPI XInputGetStateHook(DWORD index, XINPUT_STATE* state)
     {
-        const DWORD result = shXInputGetState.stdcall<DWORD>(index, state);
-        if (result == ERROR_SUCCESS && state && index < XUSER_MAX_COUNT)
+        ++hookDepth;
+        const DWORD result = xinputHooks[N].stdcall<DWORD>(index, state);
+        --hookDepth;
+        if (!xinputCalled[N].exchange(true))
+        {
+            char name[32];
+            sprintf_s(name, "%ls", XInputNames[N]);
+            Log(std::string("The game reads the pad through ") + name + ", pad " + std::to_string(index) + ", result " + std::to_string(result));
+        }
+        if (hookDepth == 0 && result == ERROR_SUCCESS && state && index < XUSER_MAX_COUNT)
             Remap(pads[index], *state);
         return result;
+    }
+
+    template <size_t... N>
+    constexpr auto MakeHookTable(std::index_sequence<N...>)
+    {
+        return std::array<void*, sizeof...(N)>{ reinterpret_cast<void*>(&XInputGetStateHook<N>)... };
+    }
+    const auto hookFunctions = MakeHookTable(std::make_index_sequence<XInputCount>{});
+
+    // Hooks XInputGetState of each loaded XInput not hooked yet; 'load' loads xinput1_3 first, the game's own
+    void HookXInput(bool load)
+    {
+        if (load)
+            LoadLibraryW(L"xinput1_3.dll");
+        for (size_t i = 0; i < XInputCount; ++i)
+        {
+            auto module = GetModuleHandleW(XInputNames[i]);
+            if (!module || xinputHooks[i])
+                continue;
+            auto target = reinterpret_cast<void*>(GetProcAddress(module, "XInputGetState"));
+            char name[32];
+            sprintf_s(name, "%ls", XInputNames[i]);
+            if (!target)
+            {
+                Log(std::string(name) + " has no XInputGetState");
+                continue;
+            }
+            // A forwarded export: the same function as one hooked already
+            bool hooked = false;
+            for (size_t j = 0; j < XInputCount; ++j)
+                hooked |= xinputTargets[j] == target;
+            if (hooked)
+            {
+                Log(std::string(name) + " shares XInputGetState with a hooked XInput");
+                continue;
+            }
+            xinputHooks[i] = safetyhook::create_inline(target, hookFunctions[i]);
+            xinputTargets[i] = target;
+            char address[16];
+            sprintf_s(address, "%p", target);
+            Log(std::string("Hook of ") + name + " (" + GetModulePath<std::string>(module) + ") at " + address + (xinputHooks[i] ? ": installed" : ": FAILED"));
+        }
     }
 
     void Update()
     {
         ++frame;
         static auto layout = FusionFixSettings.GetRef("PREF_CONTROLLERLAYOUT");
-        Context next = Context::Standard;
-        if (layout->get() && !Natives::IsPauseMenuActive() && CPlayer::getLocalPlayerPed())
+        const int32_t layoutValue = layout ? layout->get() : -1;
+        const bool pauseMenu = Natives::IsPauseMenuActive();
+        const bool hasPed = CPlayer::getLocalPlayerPed() != 0;
+        Ped ped = 0;
+        bool control = false, onFoot = false, phone = false, minigame = false, melee = false;
+        if (layoutValue == 1 && !pauseMenu && hasPed)
         {
-            Ped ped = 0;
             Natives::GetPlayerChar(Natives::GetPlayerId(), &ped);
-            if (ped && Natives::IsPlayerControlOn(Natives::GetPlayerId()) && Natives::IsCharOnFoot(ped) &&
-                !Natives::CanPhoneBeSeenOnScreen() && !Natives::IsMinigameInProgress())
-                next = Natives::IsCharInMeleeCombat(ped) ? Context::Melee : Context::OnFoot;
+            if (ped)
+            {
+                control = Natives::IsPlayerControlOn(Natives::GetPlayerId());
+                onFoot = Natives::IsCharOnFoot(ped);
+                phone = Natives::CanPhoneBeSeenOnScreen();
+                minigame = Natives::IsMinigameInProgress();
+                melee = Natives::IsCharInMeleeCombat(ped);
+            }
         }
+        Context next = Context::Standard;
+        if (layoutValue == 1 && !pauseMenu && ped && control && onFoot && !phone && !minigame)
+            next = melee ? Context::Melee : Context::OnFoot;
+
+        static Context logged = Context::Standard;
+        static std::string loggedReasons;
+        const std::string reasons = "layout " + std::to_string(layoutValue) + ", pause menu " + std::to_string(pauseMenu) +
+            ", player " + std::to_string(ped != 0) + ", control " + std::to_string(control) + ", on foot " + std::to_string(onFoot) +
+            ", phone " + std::to_string(phone) + ", minigame " + std::to_string(minigame) + ", melee " + std::to_string(melee);
+        if (next != logged || reasons != loggedReasons)
+        {
+            constexpr const char* names[] = { "standard", "GTA VI on foot", "GTA VI fist fight" };
+            Log(std::string("Layout ") + names[static_cast<int32_t>(next)] + " (" + reasons + ")");
+            logged = next;
+            loggedReasons = reasons;
+        }
+
         context = next;
         contextTime = GetTickCount64();
     }
@@ -153,13 +290,16 @@ public:
     {
         FusionFix::onInitEvent() += []()
         {
-            // The DLL the game reads the pad with; loading it here gives the game the same module later
-            auto module = LoadLibraryW(L"xinput1_3.dll");
-            auto getState = module ? GetProcAddress(module, "XInputGetState") : nullptr;
-            if (getState)
-                ControllerLayout::shXInputGetState = safetyhook::create_inline(reinterpret_cast<void*>(getState), ControllerLayout::XInputGetStateHook);
+            using namespace ControllerLayout;
+            if (auto cfg = SettingsPlugin().CfgPath(); !cfg.empty())
+                logFile.open(cfg.parent_path() / L"GTAIV.EFLC.FusionFix.controller.log", std::ios::trunc);
+            Log(std::string("Controller Layout, ") + rsc_ProductVersion + (FusionFixGraphicsApi::OnWine() ? ", Wine/Proton" : ", Windows"));
 
-            FusionFix::onGameProcessEvent() += ControllerLayout::Update;
+            // xinput1_3 is the game's; loading it here gives the game the same module later. XInputs the game loads
+            // another way are hooked at its first frame.
+            HookXInput(true);
+            FusionFix::onGameInitEvent() += []() { HookXInput(false); };
+            FusionFix::onGameProcessEvent() += Update;
         };
     }
 } ControllerLayoutInit;
