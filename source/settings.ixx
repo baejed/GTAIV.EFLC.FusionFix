@@ -2489,6 +2489,7 @@ public:
             { "PREF_AUTOCENTERCAMERA",       "MISC.AutoCenterCamera" },
             { "PREF_POPULATIONVARIETY",      "MISC.PopulationVariety" },
             { "PREF_SHADERPRECOMPILE",       "MAIN.ShaderPrecompile" },
+            { "PREF_CONTROLLERLAYOUT",       "MISC.ControllerLayout" },
         };
 
         for (auto& [name, id] : arr)
@@ -2581,6 +2582,7 @@ public:
                 AddSetting(screen, "MISC.DelayBeforeCenteringCameraPadInCar", sensitivity);
                 AddSetting(screen, "MISC.CameraTurnSpeedPadInCar", sensitivity);
                 AddSetting(screen, "MISC.Buttons", sensitivity);
+                AddSetting(screen, "MISC.ControllerLayout", sensitivity);
             }
             RemoveOption(screen, "MO_SENS", sensitivity);
         }

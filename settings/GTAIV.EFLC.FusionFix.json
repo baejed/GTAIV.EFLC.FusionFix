@@ -404,6 +404,12 @@
       "page": "gamepad", "group": "@group.camera", "control": [ "cycler", "dropdown" ]
     },
     {
+      "id": "MISC.ControllerLayout", "type": "choice", "default": 0,
+      "choices": [ { "value": 0, "label": "@layout.standard" }, { "value": 1, "label": "GTA VI" } ],
+      "label": "@Controller Layout", "description": "@MISC.ControllerLayout.description",
+      "page": "gamepad", "control": [ "cycler", "dropdown" ]
+    },
+    {
       "id": "MISC.AltDialogue", "type": "bool", "default": 0,
       "label": "@Alt. Dialogues", "description": "@MISC.AltDialogue.description",
       "page": "audio", "control": [ "switch", "cycler" ]
